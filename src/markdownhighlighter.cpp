@@ -1,6 +1,7 @@
 #include "markdownhighlighter.h"
 
 #include "mathrenderer.h"
+#include "tablerender.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QColor>
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 
 namespace {
 // Stands in for math while markup is matched, so markup can neither start nor
@@ -35,7 +37,8 @@ struct MathBox {
 };
 
 // What the highlighter hid in a block and the space it held in its place,
-// kept so the overlay draws exactly what the text layout made room for.
+// kept so the overlay draws exactly what the text layout made room for: the
+// formulas in a block, or the table whose header row the block is.
 class MathBlockData : public QTextBlockUserData {
 public:
     struct Formula {
@@ -47,6 +50,7 @@ public:
         QString tex;
     };
     QList<Formula> formulas;
+    std::shared_ptr<const TableRender> table;
 };
 
 qreal mathAvailableWidth(const QTextDocument *document) {
@@ -71,6 +75,127 @@ bool isBlank(const QString &text, int from, int to) {
             return false;
     }
     return true;
+}
+
+// Follows fenced code a line at a time. Fences open and close with ``` or
+// ~~~, indented up to three spaces.
+class FenceTracker {
+public:
+    // Whether the line is code: inside a fence, or a fence's opening or closing line.
+    bool isCode(const QString &text, int lineStart, int lineEnd) {
+        int marker = lineStart;
+        while (marker < lineEnd && marker - lineStart < 3 && text.at(marker) == QLatin1Char(' '))
+            ++marker;
+        int run = 0;
+        if (marker < lineEnd && (text.at(marker) == QLatin1Char('`') || text.at(marker) == QLatin1Char('~'))) {
+            while (marker + run < lineEnd && text.at(marker + run) == text.at(marker))
+                ++run;
+        }
+        if (m_length > 0) {
+            if (run >= m_length && text.at(marker) == m_fence && isBlank(text, marker + run, lineEnd))
+                m_length = 0;
+            return true;
+        }
+        if (run >= 3) {
+            m_fence = text.at(marker);
+            m_length = run;
+            return true;
+        }
+        return false;
+    }
+
+private:
+    QChar m_fence;
+    int m_length = 0;
+};
+
+// Where a position before an edit is after it.
+int mappedPosition(int p, int position, int charsRemoved, int charsAdded) {
+    if (p < position)
+        return p;
+    if (p >= position + charsRemoved)
+        return p + charsAdded - charsRemoved;
+    return charsRemoved == charsAdded ? p : position;
+}
+
+// Whether the character at i is escaped by an odd run of backslashes after from.
+bool isEscaped(const QString &text, int i, int from) {
+    int backslashes = 0;
+    while (i - backslashes - 1 >= from && text.at(i - backslashes - 1) == QLatin1Char('\\'))
+        ++backslashes;
+    return backslashes % 2 == 1;
+}
+
+// The cells of a table row in [from, to), trimmed of spaces: split at pipes
+// not escaped by a backslash, the row's leading and trailing pipe dropped.
+QList<MarkdownHighlighter::Span> tableCells(const QString &text, int from, int to, bool *hasPipe) {
+    *hasPipe = false;
+    while (from < to && text.at(from).isSpace())
+        ++from;
+    while (to > from && text.at(to - 1).isSpace())
+        --to;
+    QList<MarkdownHighlighter::Span> cells;
+    if (from >= to)
+        return cells;
+    if (text.at(from) == QLatin1Char('|')) {
+        ++from;
+        *hasPipe = true;
+    }
+    if (to > from && text.at(to - 1) == QLatin1Char('|') && !isEscaped(text, to - 1, from)) {
+        --to;
+        *hasPipe = true;
+    }
+    int cellStart = from;
+    for (int i = from; i <= to; ++i) {
+        if (i < to && text.at(i) == QLatin1Char('\\')) {
+            ++i;
+            continue;
+        }
+        if (i < to && text.at(i) != QLatin1Char('|'))
+            continue;
+        if (i < to)
+            *hasPipe = true;
+        int start = cellStart;
+        int end = i;
+        while (start < end && text.at(start).isSpace())
+            ++start;
+        while (end > start && text.at(end - 1).isSpace())
+            --end;
+        cells.append({start, end - start});
+        cellStart = i + 1;
+    }
+    return cells;
+}
+
+// The column alignments a delimiter row sets, or nothing if it is not one:
+// each cell dashes, with a colon on the side it aligns to, or on both to center.
+std::optional<QList<Qt::Alignment>> delimiterAlignments(const QString &text,
+                                                        const QList<MarkdownHighlighter::Span> &cells) {
+    QList<Qt::Alignment> alignments;
+    for (const MarkdownHighlighter::Span &cell : cells) {
+        const QStringView content = QStringView(text).mid(cell.start, cell.length);
+        const bool left = content.startsWith(QLatin1Char(':'));
+        const bool right = content.endsWith(QLatin1Char(':'));
+        const QStringView dashes = content.mid(left ? 1 : 0, content.size() - (left ? 1 : 0) - (right ? 1 : 0));
+        if (dashes.isEmpty() || !std::all_of(dashes.cbegin(), dashes.cend(), [](QChar c) { return c == QLatin1Char('-'); }))
+            return std::nullopt;
+        alignments.append(left && right ? Qt::AlignHCenter : right ? Qt::AlignRight : Qt::AlignLeft);
+    }
+    return alignments;
+}
+
+int indentation(const QString &text, int lineStart, int lineEnd) {
+    int column = 0;
+    for (int i = lineStart; i < lineEnd && text.at(i) == QLatin1Char(' '); ++i)
+        ++column;
+    return column;
+}
+
+// Whether a line starts a block that ends a table above it: a heading, a
+// quote or a code fence.
+bool startsBlock(const QString &text, int lineStart, int lineEnd) {
+    static const QRegularExpression blockRe(QStringLiteral("^ {0,3}(?:#{1,6}(?:\\s|$)|>|```|~~~)"));
+    return blockRe.matchView(QStringView(text).mid(lineStart, lineEnd - lineStart)).hasMatch();
 }
 
 // The next unescaped occurrence of a closing delimiter in [from, to), or -1.
@@ -169,7 +294,9 @@ MarkdownHighlighter::MarkdownHighlighter(QTextDocument *document)
             &MarkdownHighlighter::documentLayoutChanged);
     m_mathRefreshTimer.setSingleShot(true);
     connect(&m_mathRefreshTimer, &QTimer::timeout, this, &MarkdownHighlighter::refreshMath);
-    m_math = mathSpans(document->toPlainText());
+    const QString text = document->toPlainText();
+    m_math = mathSpans(text);
+    m_tables = tables(text);
     m_mathCaret = QTextCursor(document);
     m_mathFont = document->defaultFont();
     m_mathTextWidth = document->textWidth();
@@ -267,6 +394,9 @@ void MarkdownHighlighter::rebuildFormats() {
     m_mathErrorFormat.setForeground(m_darkMode ? QColor(QStringLiteral("#e5534b"))
                                                : QColor(QStringLiteral("#c9302c")));
 
+    // Tables are laid out in these colours.
+    m_tableRenders.clear();
+
     m_searchFormat = QTextCharFormat();
     m_searchFormat.setBackground(m_darkMode ? QColor(QStringLiteral("#725b18"))
                                             : QColor(QStringLiteral("#ffe58a")));
@@ -276,6 +406,13 @@ void MarkdownHighlighter::rebuildFormats() {
 }
 
 void MarkdownHighlighter::highlightBlock(const QString &text) {
+    const int table = tableAt(currentBlock().position());
+    const int caret = m_mathCaret.position();
+    if (table >= 0 && (caret < m_tables.at(table).start || caret > m_tables.at(table).end)) {
+        highlightTableRow(text, table);
+        return;
+    }
+
     if (!text.isEmpty()) {
         highlightMarkers(text);
         if (text.contains(QLatin1Char('`')) || text.contains(QLatin1Char('*'))
@@ -461,6 +598,28 @@ QTextCharFormat mathSpaceFormat(const QTextDocument *document, const QTextBlock 
     return format;
 }
 
+// The character that holds a table row's height in the editor: zero wide, in
+// a font size that makes its line at least that tall.
+QTextCharFormat rowSpaceFormat(const QTextDocument *document, const QTextBlock &block,
+                               qreal height, QChar glyph) {
+    const QTextBlockFormat blockFormat = block.blockFormat();
+    const qreal spacing = blockFormat.lineHeightType() == QTextBlockFormat::ProportionalHeight
+        ? blockFormat.lineHeight() / 100 : 1;
+    QFont font = document->defaultFont();
+    const int basePixelSize = font.pixelSize() > 0 ? font.pixelSize() : QFontInfo(font).pixelSize();
+    int pixelSize = qMax(1, qCeil(basePixelSize * height / (QFontMetricsF(font).height() * spacing)));
+    font.setPixelSize(pixelSize);
+    while (QFontMetricsF(font).height() * spacing < height)
+        font.setPixelSize(++pixelSize);
+
+    QTextCharFormat format;
+    format.setForeground(Qt::transparent);
+    format.setProperty(QTextFormat::FontPixelSize, pixelSize);
+    format.setFontLetterSpacingType(QFont::AbsoluteSpacing);
+    format.setFontLetterSpacing(-QFontMetricsF(font).horizontalAdvance(glyph));
+    return format;
+}
+
 const MathBlockData::Formula *placedFormula(const QTextBlock &block,
                                             const MarkdownHighlighter::MathSpan &span) {
     const auto *data = static_cast<const MathBlockData *>(block.userData());
@@ -481,33 +640,14 @@ QList<MarkdownHighlighter::MathSpan> MarkdownHighlighter::mathSpans(const QStrin
         return spans;
 
     const int length = int(text.size());
-    QChar fence;
-    int fenceLength = 0;
+    FenceTracker fences;
     int lineStart = 0;
     while (lineStart <= length) {
         int lineEnd = int(text.indexOf(QLatin1Char('\n'), lineStart));
         if (lineEnd < 0)
             lineEnd = length;
         int nextLine = lineEnd + 1;
-
-        // Fenced code opens and closes with ``` or ~~~, indented up to three spaces.
-        int marker = lineStart;
-        while (marker < lineEnd && marker - lineStart < 3 && text.at(marker) == QLatin1Char(' '))
-            ++marker;
-        int run = 0;
-        if (marker < lineEnd && (text.at(marker) == QLatin1Char('`') || text.at(marker) == QLatin1Char('~'))) {
-            while (marker + run < lineEnd && text.at(marker + run) == text.at(marker))
-                ++run;
-        }
-        if (fenceLength > 0) {
-            if (run >= fenceLength && text.at(marker) == fence && isBlank(text, marker + run, lineEnd))
-                fenceLength = 0;
-            lineStart = nextLine;
-            continue;
-        }
-        if (run >= 3) {
-            fence = text.at(marker);
-            fenceLength = run;
+        if (fences.isCode(text, lineStart, lineEnd)) {
             lineStart = nextLine;
             continue;
         }
@@ -587,6 +727,79 @@ QList<MarkdownHighlighter::MathSpan> MarkdownHighlighter::mathSpans(const QStrin
     return spans;
 }
 
+QList<MarkdownHighlighter::Table> MarkdownHighlighter::tables(const QString &text) {
+    QList<Table> found;
+    if (!text.contains(QLatin1Char('|')))
+        return found;
+
+    struct Line {
+        int start;
+        int end;
+        bool code;
+    };
+    QList<Line> lines;
+    FenceTracker fences;
+    for (int start = 0; start <= text.size();) {
+        int end = int(text.indexOf(QLatin1Char('\n'), start));
+        if (end < 0)
+            end = int(text.size());
+        lines.append({start, end, fences.isCode(text, start, end)});
+        start = end + 1;
+    }
+
+    const auto hasPipe = [&text](const Line &line) {
+        const qsizetype pipe = text.indexOf(QLatin1Char('|'), line.start);
+        return pipe >= 0 && pipe < line.end;
+    };
+    for (int i = 0; i + 1 < lines.size(); ++i) {
+        const Line &header = lines.at(i);
+        const Line &delimiter = lines.at(i + 1);
+        if (header.code || delimiter.code || !hasPipe(delimiter) || !hasPipe(header)
+            || indentation(text, header.start, header.end) >= 4
+            || startsBlock(text, header.start, header.end)) {
+            continue;
+        }
+        bool pipe = false;
+        const QList<Span> delimiterCells = tableCells(text, delimiter.start, delimiter.end, &pipe);
+        const std::optional<QList<Qt::Alignment>> alignments =
+            pipe ? delimiterAlignments(text, delimiterCells) : std::nullopt;
+        if (!alignments || alignments->isEmpty())
+            continue;
+        const QList<Span> headerCells = tableCells(text, header.start, header.end, &pipe);
+        if (!pipe || headerCells.size() != alignments->size())
+            continue;
+
+        Table table;
+        table.start = header.start;
+        table.alignments = *alignments;
+        table.lines = {header.start, delimiter.start};
+        table.rows.append(headerCells);
+        int last = i + 1;
+        for (int j = i + 2; j < lines.size(); ++j) {
+            const Line &line = lines.at(j);
+            if (line.code || isBlank(text, line.start, line.end)
+                || startsBlock(text, line.start, line.end)) {
+                break;
+            }
+            QList<Span> cells = tableCells(text, line.start, line.end, &pipe);
+            if (!pipe)
+                break;
+            // Extra cells are dropped and missing ones are empty.
+            cells.resize(qMin(cells.size(), alignments->size()));
+            while (cells.size() < alignments->size())
+                cells.append({line.end, 0});
+            table.lines.append(line.start);
+            table.rows.append(cells);
+            last = j;
+        }
+        table.end = lines.at(last).end;
+        table.source = text.mid(table.start, table.end - table.start);
+        found.append(table);
+        i = last;
+    }
+    return found;
+}
+
 void MarkdownHighlighter::setMathRenderer(MathRenderer *renderer) {
     if (m_mathRenderer)
         disconnect(m_mathRenderer, nullptr, this, nullptr);
@@ -596,6 +809,7 @@ void MarkdownHighlighter::setMathRenderer(MathRenderer *renderer) {
     updateMathPreamble();
     for (const MathSpan &span : std::as_const(m_math))
         scheduleMathRefresh(span.start, span.end);
+    refreshAllTables();
 }
 
 void MarkdownHighlighter::updateMathPreamble() {
@@ -619,6 +833,7 @@ void MarkdownHighlighter::updateMathPreamble() {
     if (m_mathRenderer->setPreamble(definitions)) {
         for (const MathSpan &span : std::as_const(m_math))
             scheduleMathRefresh(span.start, span.end);
+        refreshAllTables();
     }
 }
 
@@ -626,10 +841,18 @@ void MarkdownHighlighter::setMathCaret(int position) {
     if (!document())
         return;
     const int before = mathSpanAt(m_mathCaret.position());
+    const int tableBefore = tableAt(m_mathCaret.position());
     m_mathCaret.setPosition(qBound(0, position, document()->characterCount() - 1));
     const int after = mathSpanAt(m_mathCaret.position());
+    const int tableAfter = tableAt(m_mathCaret.position());
     if (m_mathRenderer)
         m_mathRenderer->setFocus(m_mathCaret.position());
+    if (tableBefore != tableAfter) {
+        for (const int index : {tableBefore, tableAfter}) {
+            if (index >= 0)
+                scheduleMathRefresh(m_tables.at(index).start, m_tables.at(index).end);
+        }
+    }
     if (before == after)
         return;
     for (const int index : {before, after}) {
@@ -752,7 +975,9 @@ QList<MarkdownHighlighter::MathPlacement> MarkdownHighlighter::mathPlacements() 
 }
 
 void MarkdownHighlighter::updateMathIndex(int position, int charsRemoved, int charsAdded) {
-    const QList<MathSpan> previous = std::exchange(m_math, mathSpans(document()->toPlainText()));
+    const QString text = document()->toPlainText();
+    updateTableIndex(text, position, charsRemoved, charsAdded);
+    const QList<MathSpan> previous = std::exchange(m_math, mathSpans(text));
     if (previous.isEmpty() && m_math.isEmpty())
         return;
     updateMathPreamble();
@@ -761,13 +986,8 @@ void MarkdownHighlighter::updateMathIndex(int position, int charsRemoved, int ch
     // Any other one is refreshed, which covers the blocks QSyntaxHighlighter
     // does not revisit: an opening $$ lines above the edit, or math below a
     // code fence that the edit opened or closed.
-    const int delta = charsAdded - charsRemoved;
     const auto map = [&](int p) {
-        if (p < position)
-            return p;
-        if (p >= position + charsRemoved)
-            return p + delta;
-        return charsRemoved == charsAdded ? p : position;
+        return mappedPosition(p, position, charsRemoved, charsAdded);
     };
     int i = 0;
     int j = 0;
@@ -794,9 +1014,19 @@ void MarkdownHighlighter::updateMathIndex(int position, int charsRemoved, int ch
 }
 
 void MarkdownHighlighter::mathRendered(const QString &tex, bool display) {
+    ++m_mathGeneration;
     for (const MathSpan &span : std::as_const(m_math)) {
         if (span.display == display && span.tex == tex)
             scheduleMathRefresh(span.start, span.end, m_mathRenderBatchMs);
+    }
+    // Cells find their formulas on their own, since a pipe ends a cell even
+    // inside math; so look for the formula in the source of tables waiting on one.
+    for (const Table &table : std::as_const(m_tables)) {
+        const auto cached = m_tableRenders.constFind(table.source);
+        if (cached != m_tableRenders.cend() && !cached->render->complete()
+            && table.source.contains(tex)) {
+            scheduleMathRefresh(table.start, table.end, m_mathRenderBatchMs);
+        }
     }
 }
 
@@ -810,6 +1040,7 @@ void MarkdownHighlighter::documentLayoutChanged() {
     // the highlighter by itself.
     const bool fontChanged = doc->defaultFont() != m_mathFont;
     if (fontChanged || doc->textWidth() != m_mathTextWidth) {
+        const qreal tablesBefore = tableAvailableWidth(m_mathTextWidth);
         const qreal narrower = qMin(doc->textWidth(), m_mathTextWidth) - 2 * doc->documentMargin();
         m_mathFont = doc->defaultFont();
         m_mathTextWidth = doc->textWidth();
@@ -818,6 +1049,10 @@ void MarkdownHighlighter::documentLayoutChanged() {
             if (fontChanged || (formula && formula->box.width >= narrower - 0.5))
                 scheduleMathRefresh(span.start, span.end);
         }
+        if (fontChanged)
+            refreshAllTables();
+        else
+            relayoutTables(tablesBefore);
     }
     emit mathLayoutChanged();
 }
@@ -841,7 +1076,14 @@ void MarkdownHighlighter::refreshMath() {
     QSet<int> refreshed;
     QTextCursor batch(doc);
     batch.beginEditBlock();
-    for (const auto &[start, end] : ranges) {
+    for (auto [start, end] : ranges) {
+        // A table's rows are laid out together: refresh the whole of it.
+        for (const Table &table : std::as_const(m_tables)) {
+            if (table.start <= end && start <= table.end) {
+                start = qMin(start, table.start);
+                end = qMax(end, table.end);
+            }
+        }
         const int stop = qBound(0, end, last);
         for (QTextBlock block = doc->findBlock(qBound(0, start, last));
              block.isValid() && block.position() <= stop; block = block.next()) {
@@ -871,4 +1113,177 @@ int MarkdownHighlighter::firstMathSpanAfter(int position) const {
                                     [position](const MathSpan &span) {
         return span.end <= position;
     }) - m_math.cbegin());
+}
+
+void MarkdownHighlighter::highlightTableRow(const QString &text, int index) {
+    const Table &table = m_tables.at(index);
+    const std::shared_ptr<const TableRender> render = tableRender(table);
+    const int line = int(table.lines.indexOf(currentBlock().position()));
+
+    // The source hides, and each row of it holds the height of its row in the
+    // grid: the header the first, the delimiter row none, every body row its
+    // own. So the drawn rows sit about where their sources are.
+    setFormat(0, int(text.size()), m_hiddenMarkerFormat);
+    qreal height = line == 0 ? render->rowHeight(0)
+                 : line >= 2 && line - 1 < render->rowCount() ? render->rowHeight(line - 1)
+                                                              : 0;
+    const qreal air = 0.25 * QFontMetricsF(document()->defaultFont()).height();
+    if (line == 0)
+        height += air;
+    if (line == table.lines.size() - 1)
+        height += air;
+    if (height > 0 && !text.isEmpty())
+        setFormat(0, 1, rowSpaceFormat(document(), currentBlock(), height, text.at(0)));
+
+    auto data = std::make_unique<MathBlockData>();
+    if (line == 0)
+        data->table = render;
+    setCurrentBlockUserData(data.release());
+}
+
+QList<MarkdownHighlighter::TablePlacement> MarkdownHighlighter::tablePlacements() const {
+    QList<TablePlacement> placements;
+    QTextDocument *doc = document();
+    if (!doc)
+        return placements;
+
+    QAbstractTextDocumentLayout *layout = doc->documentLayout();
+    for (const Table &table : m_tables) {
+        const QTextBlock first = doc->findBlock(table.start);
+        const auto *data = static_cast<const MathBlockData *>(first.userData());
+        if (!data || !data->table || !first.layout() || first.layout()->lineCount() == 0)
+            continue;
+
+        // Centered between the lines its source holds; on the text column,
+        // or centered on it when wider.
+        const QTextBlock last = doc->findBlock(table.end);
+        const QTextBlock after = last.next();
+        const QRectF firstRect = layout->blockBoundingRect(first);
+        const qreal top = firstRect.top();
+        const qreal bottom = after.isValid() ? layout->blockBoundingRect(after).top()
+                                             : layout->blockBoundingRect(last).bottom();
+        const QTextLine line = first.layout()->lineAt(0);
+        const qreal columnLeft = firstRect.left() + line.x();
+        const qreal columnWidth = line.width();
+        const QSizeF size = data->table->size();
+        const qreal left = size.width() <= columnWidth
+            ? columnLeft : columnLeft + (columnWidth - size.width()) / 2;
+        placements.append({QRectF(QPointF(left, top + (bottom - top - size.height()) / 2), size),
+                           QRectF(qMin(left, columnLeft), top, qMax(size.width(), columnWidth),
+                                  bottom - top),
+                           table.start, table.end, data->table});
+    }
+    return placements;
+}
+
+void MarkdownHighlighter::setTableWidth(qreal width) {
+    if (qAbs(width - m_tableWidth) < 0.5)
+        return;
+    const qreal before = document() ? tableAvailableWidth(document()->textWidth()) : 0;
+    m_tableWidth = width;
+    if (document())
+        relayoutTables(before);
+}
+
+qreal MarkdownHighlighter::tableAvailableWidth(qreal textWidth) const {
+    const qreal column = textWidth > 0 ? textWidth - 2 * document()->documentMargin() : 0;
+    return qMax(column, m_tableWidth);
+}
+
+void MarkdownHighlighter::updateTableIndex(const QString &text, int position, int charsRemoved,
+                                           int charsAdded) {
+    const QList<Table> previous = std::exchange(m_tables, tables(text));
+    if (previous.isEmpty() && m_tables.isEmpty())
+        return;
+
+    // A table the edit left as it was is highlighted correctly already. Any
+    // other is refreshed where it was and where it is: QSyntaxHighlighter
+    // revisits only the rows the edit touched, and a table's rows depend on
+    // one another.
+    const auto map = [&](int p) {
+        return mappedPosition(p, position, charsRemoved, charsAdded);
+    };
+    const auto kept = [&](const Table &old, const Table &table) {
+        return map(old.start) == table.start && map(old.end) == table.end
+               && old.source == table.source;
+    };
+    for (const Table &old : previous) {
+        if (std::none_of(m_tables.cbegin(), m_tables.cend(),
+                         [&](const Table &table) { return kept(old, table); })) {
+            scheduleMathRefresh(map(old.start), qMax(map(old.start), map(old.end)));
+        }
+    }
+    QSet<QString> sources;
+    for (const Table &table : std::as_const(m_tables)) {
+        sources.insert(table.source);
+        if (std::none_of(previous.cbegin(), previous.cend(),
+                         [&](const Table &old) { return kept(old, table); })) {
+            scheduleMathRefresh(table.start, table.end);
+        }
+    }
+    m_tableRenders.removeIf([&sources](const QHash<QString, CachedTable>::iterator &entry) {
+        return !sources.contains(entry.key());
+    });
+}
+
+int MarkdownHighlighter::tableAt(int position) const {
+    // The caret at either edge of a table counts as inside it.
+    const auto found = std::partition_point(m_tables.cbegin(), m_tables.cend(),
+                                            [position](const Table &table) {
+        return table.end < position;
+    });
+    return found != m_tables.cend() && found->start <= position
+               ? int(found - m_tables.cbegin()) : -1;
+}
+
+std::shared_ptr<const TableRender> MarkdownHighlighter::tableRender(const Table &table) {
+    // A layout waiting on formulas is redone once any has been typeset since.
+    const auto cached = m_tableRenders.constFind(table.source);
+    if (cached != m_tableRenders.cend()
+        && (cached->render->complete() || cached->mathGeneration == m_mathGeneration)) {
+        return cached->render;
+    }
+
+    TableRender::Style style;
+    style.font = document()->defaultFont();
+    style.text = m_boldFormat.foreground().color();
+    style.rule = m_markerFormat.foreground().color();
+    style.link = m_linkFormat.foreground().color();
+    style.codeBackground = m_codeFormat.background().color();
+    style.error = m_mathErrorFormat.foreground().color();
+    const auto math = [this](const QString &tex, bool display, int position) {
+        return m_mathRenderer ? m_mathRenderer->result(tex, display, position)
+                              : std::optional<MathRenderer::Result>();
+    };
+    auto render = std::make_shared<const TableRender>(
+        table, style, tableAvailableWidth(document()->textWidth()), math);
+    m_tableRenders.insert(table.source, {render, m_mathGeneration});
+    return render;
+}
+
+void MarkdownHighlighter::relayoutTables(qreal availableBefore) {
+    const qreal available = tableAvailableWidth(document()->textWidth());
+    if (qAbs(available - availableBefore) < 0.5)
+        return;
+    // A table narrower than both widths is laid out the same either way.
+    const qreal narrower = qMin(available, availableBefore);
+    QSet<QString> changed;
+    for (auto entry = m_tableRenders.begin(); entry != m_tableRenders.end();) {
+        if (narrower <= 0 || entry->render->naturalWidth() > narrower - 0.5) {
+            changed.insert(entry.key());
+            entry = m_tableRenders.erase(entry);
+        } else {
+            ++entry;
+        }
+    }
+    for (const Table &table : std::as_const(m_tables)) {
+        if (changed.contains(table.source))
+            scheduleMathRefresh(table.start, table.end);
+    }
+}
+
+void MarkdownHighlighter::refreshAllTables() {
+    m_tableRenders.clear();
+    for (const Table &table : std::as_const(m_tables))
+        scheduleMathRefresh(table.start, table.end);
 }

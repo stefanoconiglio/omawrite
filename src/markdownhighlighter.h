@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QFont>
+#include <QHash>
 #include <QPointer>
 #include <QRectF>
 #include <QRegularExpression>
@@ -9,7 +10,10 @@
 #include <QTextCursor>
 #include <QTimer>
 
+#include <memory>
+
 class MathRenderer;
+class TableRender;
 
 class MarkdownHighlighter : public QSyntaxHighlighter {
     Q_OBJECT
@@ -67,8 +71,40 @@ public:
         QByteArray svg;
     };
 
+    // A GitHub pipe table: a header row, a delimiter row of dashes with
+    // optional colons, and body rows up to a blank line or a line without a
+    // pipe. Cells split at pipes not escaped by a backslash, even inside math
+    // and code, as GitHub and HackMD split them.
+    struct Table {
+        int start = 0;     // the header row's first character
+        int end = 0;       // just past the last row
+        QString source;    // the text from start to end
+        QList<int> lines;  // where each row starts: header, delimiter, body rows
+        QList<Qt::Alignment> alignments; // one per column
+        // The cells of the header and of each body row, one per column, as
+        // spans of the document without their surrounding spaces.
+        QList<QList<Span>> rows;
+    };
+
+    // The tables of a whole document, in order; fenced code is skipped.
+    static QList<Table> tables(const QString &text);
+
+    // Where a rendered table goes over its hidden source, in document coordinates.
+    struct TablePlacement {
+        QRectF image;
+        QRectF backing; // the space held for the table, painted when selected
+        int start;
+        int end;
+        std::shared_ptr<const TableRender> render;
+    };
+
+    QList<TablePlacement> tablePlacements() const;
+    // How wide a table may be drawn, centered on the text column, when it
+    // does not fit the column itself.
+    void setTableWidth(qreal width);
+
     void setMathRenderer(MathRenderer *renderer);
-    // A formula shows its source while the caret is in it or at its edges.
+    // A formula or a table shows its source while the caret is in it or at its edges.
     void setMathCaret(int position);
     QList<Span> mathSegments(const QTextBlock &block) const;
     QList<MathPlacement> mathPlacements() const;
@@ -86,6 +122,7 @@ private:
     void highlightInline(const QString &text, const QList<Span> &math);
     void highlightMath(const QString &text);
     void highlightSearch(const QString &text);
+    void highlightTableRow(const QString &text, int table);
 
     void updateMathIndex(int position, int charsRemoved, int charsAdded);
     void mathRendered(const QString &tex, bool display);
@@ -95,6 +132,13 @@ private:
     void refreshMath();
     int mathSpanAt(int position) const;
     int firstMathSpanAfter(int position) const;
+
+    void updateTableIndex(const QString &text, int position, int charsRemoved, int charsAdded);
+    int tableAt(int position) const;
+    std::shared_ptr<const TableRender> tableRender(const Table &table);
+    qreal tableAvailableWidth(qreal textWidth) const;
+    void relayoutTables(qreal availableBefore);
+    void refreshAllTables();
 
     bool m_darkMode = true;
     QString m_customBackground;
@@ -122,4 +166,13 @@ private:
     int m_mathRenderBatchMs = 40;
     QFont m_mathFont;
     qreal m_mathTextWidth = -1;
+
+    QList<Table> m_tables;
+    struct CachedTable {
+        std::shared_ptr<const TableRender> render;
+        int mathGeneration = 0; // m_mathGeneration when it was laid out
+    };
+    QHash<QString, CachedTable> m_tableRenders; // by source
+    int m_mathGeneration = 0; // counts the formulas typeset so far
+    qreal m_tableWidth = 0;
 };

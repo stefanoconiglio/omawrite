@@ -185,6 +185,7 @@ void Backend::attachDocument(QObject *textDocument) {
     m_highlighter->setDarkMode(m_darkMode);
     m_highlighter->setColors(m_themeBackground, m_themeForeground, m_themeAccent);
     m_highlighter->setMathRenderer(&m_mathRenderer);
+    m_highlighter->setTableWidth(m_tableWidth);
     connect(m_highlighter, &MarkdownHighlighter::mathLayoutChanged, this,
             &Backend::mathPlacementsChanged);
 
@@ -405,6 +406,20 @@ void Backend::setMathCaret(int position) {
 QList<MarkdownHighlighter::MathPlacement> Backend::mathPlacements() const {
     return m_highlighter ? m_highlighter->mathPlacements()
                          : QList<MarkdownHighlighter::MathPlacement>();
+}
+
+QList<MarkdownHighlighter::TablePlacement> Backend::tablePlacements() const {
+    return m_highlighter ? m_highlighter->tablePlacements()
+                         : QList<MarkdownHighlighter::TablePlacement>();
+}
+
+void Backend::setTableWidth(qreal width) {
+    if (qAbs(m_tableWidth - width) < 0.5)
+        return;
+    m_tableWidth = width;
+    if (m_highlighter)
+        m_highlighter->setTableWidth(width);
+    emit tableWidthChanged();
 }
 
 void Backend::setSearchHighlight(const QString &query, int currentMatchStart) {

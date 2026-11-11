@@ -790,6 +790,20 @@ ApplicationWindow {
                     selectionColor: win.selectionFill
                     selectionStart: editor.selectionStart
                     selectionEnd: editor.selectionEnd
+                    // A click on a rendered table opens its source where it landed.
+                    onTableClicked: function(position) {
+                        editor.forceActiveFocus();
+                        editor.cursorPosition = position;
+                    }
+                }
+
+                // A table too wide for the text column may use the window's
+                // width, centered on the column and clear of the scroll bar.
+                Binding {
+                    target: backend
+                    property: "tableWidth"
+                    value: Math.max(editor.width - editor.leftPadding - editor.rightPadding,
+                                    editorFlick.width - 4 * writerFontMetrics.averageCharacterWidth)
                 }
 
                 Text {

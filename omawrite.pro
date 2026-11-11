@@ -9,6 +9,7 @@ HEADERS += \
     src/markdownhighlighter.h \
     src/mathoverlay.h \
     src/mathrenderer.h \
+    src/tablerender.h \
     src/systemtheme.h
 
 SOURCES += \
@@ -17,6 +18,7 @@ SOURCES += \
     src/markdownhighlighter.cpp \
     src/mathoverlay.cpp \
     src/mathrenderer.cpp \
+    src/tablerender.cpp \
     src/systemtheme.cpp
 
 RESOURCES += src/resources.qrc src/mathjax.qrc

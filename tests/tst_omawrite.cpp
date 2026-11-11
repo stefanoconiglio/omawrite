@@ -13,6 +13,7 @@
 #include "markdownhighlighter.h"
 #include "mathoverlay.h"
 #include "mathrenderer.h"
+#include "tablerender.h"
 
 class OmawriteTest : public QObject {
     Q_OBJECT
@@ -122,6 +123,106 @@ private slots:
         QCOMPARE(markup.size(), 1);
         QCOMPARE(markup.at(0).kind, MarkdownHighlighter::InlineKind::Italic);
         QCOMPARE(markup.at(0).content.start, int(text.indexOf(QStringLiteral("it"))));
+    }
+
+    void findsTables() {
+        const auto tables = [](const QString &text) { return MarkdownHighlighter::tables(text); };
+        const auto cell = [](const QString &text, const MarkdownHighlighter::Span &span) {
+            return text.mid(span.start, span.length);
+        };
+
+        QString text = QStringLiteral("intro\n| a | b |\n|:--|:-:|\n| 1 | 2 |\n\nafter");
+        auto found = tables(text);
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found.at(0).start, int(text.indexOf(u'|')));
+        QCOMPARE(found.at(0).end, int(text.indexOf(QStringLiteral("\n\nafter"))));
+        QCOMPARE(found.at(0).source, text.mid(found.at(0).start, found.at(0).end - found.at(0).start));
+        QCOMPARE(found.at(0).lines.size(), 3);
+        QCOMPARE(found.at(0).alignments, (QList<Qt::Alignment>{Qt::AlignLeft, Qt::AlignHCenter}));
+        QCOMPARE(found.at(0).rows.size(), 2);
+        QCOMPARE(cell(text, found.at(0).rows.at(0).at(1)), QStringLiteral("b"));
+        QCOMPARE(cell(text, found.at(0).rows.at(1).at(0)), QStringLiteral("1"));
+
+        // An escaped pipe stays in its cell; any other splits, in math too, as on GitHub.
+        text = QStringLiteral("| a \\| b | $x|y$ |\n|---|---|--:|");
+        found = tables(text);
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found.at(0).alignments.at(2), Qt::AlignRight);
+        QCOMPARE(cell(text, found.at(0).rows.at(0).at(0)), QStringLiteral("a \\| b"));
+        QCOMPARE(cell(text, found.at(0).rows.at(0).at(2)), QStringLiteral("y$"));
+
+        // Missing cells are empty and extra ones dropped; a line without a pipe ends the table.
+        text = QStringLiteral("|a|b|\n|-|-|\n|1|\n|1|2|3|\nplain\n|x|y|");
+        found = tables(text);
+        QCOMPARE(found.size(), 1);
+        QCOMPARE(found.at(0).rows.size(), 3);
+        QCOMPARE(found.at(0).rows.at(1).at(1).length, 0);
+        QCOMPARE(cell(text, found.at(0).rows.at(2).at(1)), QStringLiteral("2"));
+        QCOMPARE(found.at(0).rows.at(2).size(), 2);
+
+        // Not tables: unequal header and delimiter, a setext heading, a rule, code.
+        QVERIFY(tables(QStringLiteral("|a|b|\n|-|")).isEmpty());
+        QVERIFY(tables(QStringLiteral("a | b\n---")).isEmpty());
+        QVERIFY(tables(QStringLiteral("| a |\n| b |")).isEmpty());
+        QVERIFY(tables(QStringLiteral("```\n|a|b|\n|-|-|\n```")).isEmpty());
+        QVERIFY(tables(QStringLiteral("    |a|b|\n    |-|-|")).isEmpty());
+    }
+
+    void laysOutTablesWithinTheirColumns() {
+        // The formula's column has a short header, so the formula sets its width.
+        const QString text = QStringLiteral(
+            "| Dataset | Mean | w/o residual (fixed configuration) |\n|---|---|--:|\n"
+            "| Amazon-ratings | $91.07 \\pm 0.42$ | **73.48** |\n");
+        const auto found = MarkdownHighlighter::tables(text);
+        QCOMPARE(found.size(), 1);
+        TableRender::Style style;
+        style.font = QFont(QStringLiteral("iA Writer Mono S"));
+        style.font.setPixelSize(20);
+        style.text = Qt::black;
+        style.rule = Qt::gray;
+        const auto math = [](const QString &, bool, int) {
+            MathRenderer::Result result;
+            result.ok = true;
+            result.svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'/>";
+            result.width = 12;
+            result.height = 1.5;
+            result.depth = 0.3;
+            return std::optional<MathRenderer::Result>(result);
+        };
+        const auto fitsItsColumns = [](const TableRender &render) {
+            for (int c = 0; c < render.columnCount(); ++c) {
+                if (render.columnLeft(c + 1) - render.columnLeft(c) < render.columnMinimumWidth(c) - 0.01)
+                    return false;
+            }
+            return true;
+        };
+
+        const TableRender natural(found.at(0), style, 0, math);
+        QVERIFY(natural.complete());
+        QCOMPARE(natural.scale(), 1.0);
+        QCOMPARE(natural.rowCount(), 2);
+        QCOMPARE(natural.size().width(), natural.naturalWidth());
+
+        // Narrower: the words wrap, but no column gets narrower than its
+        // longest word or formula.
+        const qreal squeezed = natural.naturalWidth() * 0.8;
+        const TableRender wrapped(found.at(0), style, squeezed, math);
+        QCOMPARE(wrapped.scale(), 1.0);
+        QVERIFY(wrapped.size().width() <= squeezed);
+        QVERIFY(wrapped.size().height() > natural.size().height());
+        QVERIFY(fitsItsColumns(wrapped));
+
+        // Narrower than its longest words: the whole grid is scaled down.
+        const TableRender scaled(found.at(0), style, 120, math);
+        QVERIFY(scaled.scale() < 1);
+        QCOMPARE(qRound(scaled.size().width()), 120);
+        QVERIFY(fitsItsColumns(scaled));
+
+        // A click lands on the source under it: the start of the first body cell.
+        const int amazon = int(text.indexOf(QStringLiteral("Amazon")));
+        const int clicked = natural.positionAt(
+            QPointF(natural.columnLeft(0) + 13, natural.rowHeight(0) + natural.rowHeight(1) / 2));
+        QVERIFY2(clicked >= amazon && clicked <= amazon + 1, qPrintable(QString::number(clicked)));
     }
 
     void rendersMathWithMathJax() {
@@ -343,6 +444,125 @@ private slots:
             editor->setProperty("cursorPosition", away);
             QTRY_COMPARE(backend.mathPlacements().size(), 3);
         }
+    }
+
+    void rendersTablesInPlace() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.data());
+        QVERIFY(window);
+        window->resize(1600, 900);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *overlay = window->findChild<QQuickItem *>(QStringLiteral("mathOverlay"));
+        QVERIFY(editor);
+        QVERIFY(overlay);
+
+        const QString text = QStringLiteral(
+            "Intro $a$\n\n| Name | Score |\n|---|--:|\n| Ada | $x^2$ |\n| Bob | **7** |\n\n"
+            "| A rather long header | Another long one here | And a third long header | "
+            "And then a fourth | Fifth |\n|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 |\n\nend");
+        editor->setProperty("text", text);
+        const int away = int(text.size());
+        editor->setProperty("cursorPosition", away);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.tablePlacements().size(), 2, 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(backend.tablePlacements().at(0).render->complete(), 20000);
+        // The table's formula is drawn in its grid, not over the hidden source.
+        QTRY_COMPARE_WITH_TIMEOUT(backend.mathPlacements().size(), 1, 20000);
+
+        const auto small = backend.tablePlacements().at(0);
+        QCOMPARE(small.start, int(text.indexOf(QStringLiteral("| Name"))));
+        QCOMPARE(small.render->rowCount(), 3);
+        // Its rows hold the grid's height, so it does not reach over the text after it.
+        QVERIFY(small.image.top() >= small.backing.top() - 0.5);
+        QVERIFY(small.image.bottom() <= small.backing.bottom() + 0.5);
+
+        // A table wider than the text column is centered on it, within the window.
+        const auto wide = backend.tablePlacements().at(1);
+        const qreal column = editor->width();
+        QVERIFY2(wide.image.width() > column, qPrintable(QString::number(wide.image.width())));
+        QVERIFY(wide.image.width() <= backend.tableWidth() + 0.5);
+        QVERIFY(qAbs(wide.image.center().x() - column / 2) < 1);
+
+        // The caret in a table shows its source; leaving renders it again.
+        editor->setProperty("cursorPosition", int(text.indexOf(QStringLiteral("Bob"))));
+        QTRY_COMPARE(backend.tablePlacements().size(), 1);
+        QTRY_COMPARE(backend.mathPlacements().size(), 2);
+        editor->setProperty("cursorPosition", away);
+        QTRY_COMPARE(backend.tablePlacements().size(), 2);
+
+        // A click on a cell opens the source where it landed, even beyond the column.
+        const auto clickAt = [&](const MarkdownHighlighter::TablePlacement &table, qreal x, qreal y) {
+            const QPointF point = table.image.topLeft()
+                                  + QPointF(table.image.width() * x, table.image.height() * y);
+            // The overlay learns of the table when it next draws.
+            QTRY_VERIFY(static_cast<MathOverlay *>(overlay)->tablePositionAt(point) >= 0);
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              overlay->mapToScene(point).toPoint());
+        };
+        clickAt(small, 0.1, 0.5);
+        QTRY_COMPARE(backend.tablePlacements().size(), 1);
+        const int ada = int(text.indexOf(QStringLiteral("Ada")));
+        int caret = editor->property("cursorPosition").toInt();
+        QVERIFY2(caret >= ada && caret <= ada + 3, qPrintable(QString::number(caret)));
+
+        editor->setProperty("cursorPosition", away);
+        QTRY_COMPARE(backend.tablePlacements().size(), 2);
+        clickAt(backend.tablePlacements().at(1), 0.01, 0.75);
+        QTRY_COMPARE(backend.tablePlacements().size(), 1);
+        caret = editor->property("cursorPosition").toInt();
+        const int one = int(text.indexOf(QStringLiteral("| 1 |"))) + 2;
+        QVERIFY2(caret >= one && caret <= one + 1, qPrintable(QString::number(caret)));
+    }
+
+    void scrollsOverTables() {
+        const QString mainQmlPath = QFINDTESTDATA("../src/Main.qml");
+        QVERIFY(!mainQmlPath.isEmpty());
+
+        Backend backend;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty(QStringLiteral("backend"), &backend);
+        QQmlComponent component(&engine, QUrl::fromLocalFile(mainQmlPath));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        QScopedPointer<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.data());
+        QVERIFY(window);
+        window->resize(1200, 700);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *editor = window->findChild<QQuickItem *>(QStringLiteral("sourceEditor"));
+        auto *overlay = window->findChild<QQuickItem *>(QStringLiteral("mathOverlay"));
+        QVERIFY(editor);
+        QVERIFY(overlay);
+        QQuickItem *flick = editor->parentItem()->parentItem();
+        QVERIFY(flick->inherits("QQuickFlickable"));
+
+        QString text = QStringLiteral("| a | b |\n|---|---|\n");
+        for (int row = 0; row < 12; ++row)
+            text += QStringLiteral("| %1 | x |\n").arg(row);
+        for (int line = 0; line < 80; ++line)
+            text += QStringLiteral("\nline %1\n").arg(line);
+        editor->setProperty("text", text);
+        editor->setProperty("cursorPosition", int(text.size()));
+        flick->setProperty("contentY", 0);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.tablePlacements().size(), 1, 20000);
+        const QRectF table = backend.tablePlacements().at(0).image;
+        QTRY_VERIFY(static_cast<MathOverlay *>(overlay)->tablePositionAt(table.center()) >= 0);
+
+        // The wheel over a rendered table scrolls the text, as anywhere else.
+        const QPointF at = overlay->mapToScene(table.center());
+        QWheelEvent wheel(at, window->mapToGlobal(at), QPoint(), QPoint(0, -120), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(window, &wheel);
+        QTRY_VERIFY(flick->property("contentY").toReal() > 0);
     }
 
     void loadsCurrentOmarchyTheme() {

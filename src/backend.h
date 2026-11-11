@@ -30,6 +30,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString themeForeground READ themeForeground NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeAccent READ themeAccent NOTIFY themeColorsChanged)
     Q_PROPERTY(QString themeSelection READ themeSelection NOTIFY themeColorsChanged)
+    // How wide a table may be drawn when it does not fit the text column.
+    Q_PROPERTY(qreal tableWidth READ tableWidth WRITE setTableWidth NOTIFY tableWidthChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -51,6 +53,8 @@ public:
     QString themeForeground() const { return m_themeForeground; }
     QString themeAccent() const { return m_themeAccent; }
     QString themeSelection() const { return m_themeSelection; }
+    qreal tableWidth() const { return m_tableWidth; }
+    void setTableWidth(qreal width);
     static int countWords(const QString &text);
     static QString normalizedLinkUrl(const QString &clipboardText);
     static QString suggestedFileName(const QString &text);
@@ -74,6 +78,7 @@ public:
     Q_INVOKABLE QVariantList hiddenRangesAt(int position) const;
     Q_INVOKABLE void setMathCaret(int position);
     QList<MarkdownHighlighter::MathPlacement> mathPlacements() const;
+    QList<MarkdownHighlighter::TablePlacement> tablePlacements() const;
     Q_INVOKABLE void setSearchHighlight(const QString &query, int currentMatchStart);
     Q_INVOKABLE void openExternalUrl(const QUrl &url);
     Q_INVOKABLE QVariantMap windowGeometry() const;
@@ -92,7 +97,9 @@ signals:
     void saveDialogRequested(const QUrl &suggestedUrl);
     void saveSucceeded();
     void externalChangeDetected(bool deleted, bool locallyModified);
+    // The formulas or tables drawn over the text may have moved, appeared or gone.
     void mathPlacementsChanged();
+    void tableWidthChanged();
 
 private:
     void loadDocumentText(const QString &text);
@@ -122,6 +129,7 @@ private:
     int m_wordCount = 0;
     bool m_darkMode = true;
     qreal m_textScale = 1.0;
+    qreal m_tableWidth = 0;
     bool m_loading = false;
     bool m_closeAfterSave = false;
     bool m_formattingTypography = false;

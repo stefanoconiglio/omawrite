@@ -1,9 +1,11 @@
 #include "mathoverlay.h"
 
 #include "backend.h"
+#include "tablerender.h"
 
 #include <QHash>
 #include <QImage>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QQuickWindow>
 #include <QSGImageNode>
@@ -11,6 +13,7 @@
 #include <QSGRectangleNode>
 #include <QSGTexture>
 #include <QSvgRenderer>
+#include <QtMath>
 
 namespace {
 // Owns the formula textures, so they are released on the render thread
@@ -48,8 +51,41 @@ QRectF snapped(const QRectF &rect, qreal dpr) {
 }
 }
 
+namespace {
+// Takes the presses on rendered tables. Qt Quick only offers a press to an
+// item whose rectangle holds it, and the overlay's own is empty, so this one
+// spans the tables, which a wide one makes reach left of the editor; within
+// it, only the tables themselves count, and the rest goes to the editor.
+class TableHitArea : public QQuickItem {
+public:
+    explicit TableHitArea(MathOverlay *overlay) : QQuickItem(overlay), m_overlay(overlay) {
+        setAcceptedMouseButtons(Qt::LeftButton);
+        setCursor(Qt::IBeamCursor);
+    }
+
+    bool contains(const QPointF &point) const override {
+        return m_overlay->tablePositionAt(mapToItem(m_overlay, point)) >= 0;
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent *event) override {
+        const int position = m_overlay->tablePositionAt(mapToItem(m_overlay, event->position()));
+        if (position < 0) {
+            event->ignore();
+            return;
+        }
+        event->accept();
+        emit m_overlay->tableClicked(position);
+    }
+
+private:
+    MathOverlay *m_overlay;
+};
+}
+
 MathOverlay::MathOverlay(QQuickItem *parent) : QQuickItem(parent) {
     setFlag(ItemHasContents);
+    m_tableHitArea = new TableHitArea(this);
 }
 
 QObject *MathOverlay::source() const {
@@ -106,13 +142,52 @@ void MathOverlay::setSelectionEnd(int position) {
 void MathOverlay::updatePolish() {
     m_placements = m_source ? m_source->mathPlacements()
                             : QList<MarkdownHighlighter::MathPlacement>();
+    m_tables = m_source ? m_source->tablePlacements()
+                        : QList<MarkdownHighlighter::TablePlacement>();
+
+    // Tables are painted here, on the GUI thread their layouts live on, and
+    // only turned into textures when the frame is synced.
+    const qreal dpr = window() ? window()->effectiveDevicePixelRatio() : 1;
+    QHash<quint64, QImage> images;
+    for (const MarkdownHighlighter::TablePlacement &table : std::as_const(m_tables)) {
+        // Painted one to one with the screen's pixels, so its text stays sharp.
+        const QSize pixels(qCeil(table.image.width() * dpr), qCeil(table.image.height() * dpr));
+        const quint64 serial = table.render->serial();
+        if (pixels.isEmpty() || images.contains(serial))
+            continue;
+        QImage image = m_tableImages.value(serial);
+        if (image.size() != pixels) {
+            image = QImage(pixels, QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            image.setDevicePixelRatio(dpr);
+            QPainter painter(&image);
+            painter.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing);
+            table.render->paint(&painter);
+        }
+        images.insert(serial, image);
+    }
+    m_tableImages = images;
+
+    QRectF tables;
+    for (const MarkdownHighlighter::TablePlacement &table : std::as_const(m_tables))
+        tables = tables.united(table.image);
+    m_tableHitArea->setPosition(tables.topLeft());
+    m_tableHitArea->setSize(tables.size());
     update();
 }
 
 void MathOverlay::itemChange(ItemChange change, const ItemChangeData &value) {
     if (change == ItemDevicePixelRatioHasChanged)
-        update();
+        polish();
     QQuickItem::itemChange(change, value);
+}
+
+int MathOverlay::tablePositionAt(const QPointF &point) const {
+    for (const MarkdownHighlighter::TablePlacement &table : std::as_const(m_tables)) {
+        if (table.image.contains(point))
+            return table.start + table.render->positionAt(point - table.image.topLeft());
+    }
+    return -1;
 }
 
 QSGNode *MathOverlay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
@@ -155,6 +230,41 @@ QSGNode *MathOverlay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *) {
         image->setOwnsTexture(false);
         image->setFiltering(QSGTexture::Linear);
         image->setRect(rect);
+        root->appendChildNode(image);
+    }
+
+    for (const MarkdownHighlighter::TablePlacement &table : std::as_const(m_tables)) {
+        // Selected source rows are drawn in the selected text colour, whatever
+        // their format says; cover them with the selection.
+        const bool selected = m_selectionStart < m_selectionEnd
+                              && m_selectionStart < table.end && table.start < m_selectionEnd;
+        if (selected && m_selectionColor.alpha() > 0) {
+            QSGRectangleNode *backing = window()->createRectangleNode();
+            backing->setRect(snapped(table.backing, dpr));
+            backing->setColor(m_selectionColor);
+            root->appendChildNode(backing);
+        }
+
+        const quint64 serial = table.render->serial();
+        const QImage picture = m_tableImages.value(serial);
+        if (picture.isNull())
+            continue;
+        const QByteArray key = "table " + QByteArray::number(serial) + ' '
+                               + QByteArray::number(picture.width()) + 'x'
+                               + QByteArray::number(picture.height());
+        QSGTexture *texture = used.value(key);
+        if (!texture)
+            texture = root->textures.take(key);
+        if (!texture)
+            texture = window()->createTextureFromImage(picture);
+        used.insert(key, texture);
+
+        QSGImageNode *image = window()->createImageNode();
+        image->setTexture(texture);
+        image->setOwnsTexture(false);
+        image->setFiltering(QSGTexture::Linear);
+        const QRectF at = snapped(table.image, dpr);
+        image->setRect(QRectF(at.topLeft(), QSizeF(picture.size()) / dpr));
         root->appendChildNode(image);
     }
     qDeleteAll(root->textures);

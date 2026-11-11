@@ -41,6 +41,18 @@ once the caret leaves it. Formulas near the caret are typeset first, and
 typeset formulas are cached under `~/.cache/Omacom/omawrite/math`, so reopening
 a note shows its math at once.
 
+## Tables
+
+GitHub pipe tables render in place as a grid, the same way: the header row in
+bold, columns aligned as the delimiter row's colons say, and inline markup and
+math shown rendered in the cells. A table wider than the text column spreads into
+the margins, centered on the column. If the window is too narrow for that, its
+cells wrap, and as a last resort the whole table is scaled down. Click a cell, or
+move the caret into the table, to edit its source; move away and it renders
+again. As on GitHub, a pipe splits cells even inside math and code; write `\|`
+for a pipe in a cell. Printed tables are laid out by Qt's Markdown renderer, with
+their formulas as TeX source.
+
 Unsaved drafts are recovered after an abnormal exit. Omawrite also watches open files
 and warns before an external change can replace local work.
 
